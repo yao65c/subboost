@@ -1,0 +1,705 @@
+import { buildDefaultUserConfig } from "@subboost/core/config/defaults";
+import {
+  decryptString,
+  encryptString,
+  generateShortCode,
+  generateToken,
+  parseSecretList,
+  sha256Hex,
+} from "./crypto";
+import { ApiError } from "./errors";
+import {
+  KEY_CONFIG,
+  KEY_LOCK,
+  KEY_SOURCES,
+  KEY_STATUS,
+  KEY_SUBS,
+  KEY_UPDATE_CHECK,
+  SHORT_CODE_PATTERN,
+  TTL_CACHE,
+  TTL_LOCK,
+  TTL_SNAPSHOT,
+  TTL_UPDATE_CHECK,
+  type CacheRecord,
+  type SnapshotRecord,
+  type SourceDto,
+  type SourceInput,
+  type SourceSummary,
+  type StatusRecord,
+  type StoredSource,
+  type StoredSubscription,
+  type SubscriptionDto,
+  type SubscriptionSourceMode,
+  resolveSourceMode,
+  type UpdateCheckRecord,
+} from "./types";
+
+export function tokenIndexKey(tokenHash: string): string {
+  return `tokidx:${tokenHash}`;
+}
+
+/**
+ * 短链索引：`short:{code}` -> subscriptionId。
+ * 命中后再回订阅记录按 shortCode 双条件校验，避免残留索引指向已撤销的短链。
+ */
+export function shortCodeKey(code: string): string {
+  return `short:${code}`;
+}
+
+export function snapshotKey(sourceId: string): string {
+  return `nodes:${sourceId}`;
+}
+
+export function cacheKey(subscriptionId: string): string {
+  return `cache:${subscriptionId}`;
+}
+
+function randomId(): string {
+  return generateToken().slice(0, 22);
+}
+
+/**
+ * ENCRYPTION_KEY 支持多值（逗号/空白分隔），第一把用于加密、全部用于解密。
+ *
+ * 轮换做法：把新密钥写在最前、旧密钥留在后面，新写入自动用新密钥，
+ * 存量密文靠密文里的 key id 选回旧密钥，无需重新录入源或重建订阅。
+ */
+function requireEncryptionKeys(env: Env): string[] {
+  const keys = parseSecretList(env.ENCRYPTION_KEY);
+  if (keys.length === 0) throw new ApiError(503, "CONFIGURATION_ERROR", "ENCRYPTION_KEY 未配置");
+  return keys;
+}
+
+/**
+ * 解密失败的 KV key 只记一次日志。
+ *
+ * 失败的成因只有两类：升级前写入的明文记录，或 ENCRYPTION_KEY 变更。
+ * 两种情况都按「未命中」处理（宁可重新抓一次 / 重新生成一次，也不让订阅输出 500），
+ * 但热路径上每个请求都刷一行日志没有意义，所以同一条记录只记一次。
+ */
+const DECRYPT_FAILURE_LOGGED = new Set<string>();
+
+function noteDecryptFailure(kvKey: string, reason: string): void {
+  if (DECRYPT_FAILURE_LOGGED.has(kvKey)) return;
+  DECRYPT_FAILURE_LOGGED.add(kvKey);
+  // 带上原因：密钥标识未知（缺旧密钥）与格式不对（升级前的明文记录）处置方式完全不同
+  console.warn(`[subboost] KV 记录解密失败，按未命中处理：${kvKey}（${reason}）`);
+}
+
+/** KV 里的结构化记录整体加密：写入前 JSON + encryptString，读出后 decryptString + JSON.parse */
+async function encryptJson(value: unknown, keys: string[]): Promise<string> {
+  return encryptString(JSON.stringify(value), keys[0]);
+}
+
+async function decryptJson<T>(
+  kvKey: string,
+  raw: string | null | undefined,
+  keys: string[]
+): Promise<T | null> {
+  if (!raw) return null;
+  try {
+    return JSON.parse(await decryptString(raw, keys)) as T;
+  } catch (err) {
+    noteDecryptFailure(kvKey, err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+async function readJsonArray<T>(kv: KVNamespace, key: string): Promise<T[]> {
+  const value = await kv.get(key, "json");
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+async function readJson<T>(kv: KVNamespace, key: string): Promise<T | null> {
+  const value = await kv.get(key, "json");
+  return value === null || value === undefined ? null : (value as T);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** 只允许当前集合的精确排列；不让过期页面覆盖新增或删除的条目。 */
+export function reorderByIds<T extends { id: string }>(items: T[], ids: string[]): T[] {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  if (ids.length !== items.length || new Set(ids).size !== ids.length || ids.some((id) => !byId.has(id))) {
+    throw new ApiError(409, "VALIDATION_ERROR", "列表已变化，请刷新后重试排序");
+  }
+  return ids.map((id) => byId.get(id)!);
+}
+
+export function createStore(env: Env) {
+  const kv = env.SUBBOOST_KV;
+
+  async function listStoredSources(): Promise<StoredSource[]> {
+    return readJsonArray<StoredSource>(kv, KEY_SOURCES);
+  }
+
+  /**
+   * 轻量源列表：不做 payload 解密，只保留生成订阅所需的路由信息。
+   * 订阅缓存命中路径只需要 kind / enabled / nodeRenames，
+   * 走 listSources() 会把每个手动源的整段节点文本都解一遍，纯属浪费。
+   */
+  async function listSourceSummaries(): Promise<SourceSummary[]> {
+    // 与 listSources 一致：未配置密钥时 fail closed
+    requireEncryptionKeys(env);
+    const stored = await listStoredSources();
+    return stored.map((item) => ({
+      id: item.id,
+      name: item.name,
+      kind: item.kind,
+      enabled: item.enabled,
+      ...(item.nodeRenames && Object.keys(item.nodeRenames).length > 0
+        ? { nodeRenames: item.nodeRenames }
+        : {}),
+      ...(item.nodeNameTemplate && item.nodeNameTemplate.length > 0
+        ? { nodeNameTemplate: item.nodeNameTemplate }
+        : {}),
+    }));
+  }
+
+  async function toSourceDto(stored: StoredSource): Promise<SourceDto> {
+    const keys = requireEncryptionKeys(env);
+    let payload: string;
+    try {
+      payload = await decryptString(stored.payloadEnc, keys);
+    } catch {
+      throw new ApiError(
+        500,
+        "INTERNAL_ERROR",
+        "源数据解密失败，请重新录入源（ENCRYPTION_KEY 可能已更换）"
+      );
+    }
+    return {
+      id: stored.id,
+      name: stored.name,
+      kind: stored.kind,
+      ...(stored.kind === "remote" ? { url: payload } : { manualText: payload }),
+      enabled: stored.enabled,
+      ...(stored.userAgent ? { userAgent: stored.userAgent } : {}),
+      ...(stored.nodeRenames && Object.keys(stored.nodeRenames).length > 0
+        ? { nodeRenames: stored.nodeRenames }
+        : {}),
+      ...(stored.nodeNameTemplate && stored.nodeNameTemplate.length > 0
+        ? { nodeNameTemplate: stored.nodeNameTemplate }
+        : {}),
+      createdAt: stored.createdAt,
+      updatedAt: stored.updatedAt,
+    };
+  }
+
+  async function listSources(): Promise<SourceDto[]> {
+    // 即使当前没有源也校验密钥，保证未配置密钥时 fail closed
+    requireEncryptionKeys(env);
+    const stored = await listStoredSources();
+    return Promise.all(stored.map((item) => toSourceDto(item)));
+  }
+
+  async function saveSources(inputs: SourceInput[]): Promise<SourceDto[]> {
+    const keys = requireEncryptionKeys(env);
+    const existing = await listStoredSources();
+    const existingById = new Map(existing.map((item) => [item.id, item]));
+    const now = new Date().toISOString();
+    const nextIds = new Set<string>();
+
+    const stored: StoredSource[] = [];
+    for (const input of inputs) {
+      const previous = existingById.get(input.id ?? "");
+      const id = previous?.id ?? randomId();
+      nextIds.add(id);
+      const payload = input.kind === "remote" ? input.url ?? "" : input.manualText ?? "";
+      const nodeRenames =
+        input.nodeRenames && Object.keys(input.nodeRenames).length > 0 ? input.nodeRenames : undefined;
+      const nodeNameTemplate =
+        input.nodeNameTemplate && input.nodeNameTemplate.length > 0 ? input.nodeNameTemplate : undefined;
+      stored.push({
+        id,
+        name: input.name,
+        kind: input.kind,
+        payloadEnc: await encryptString(payload, keys[0]),
+        enabled: input.enabled ?? true,
+        ...(input.userAgent ? { userAgent: input.userAgent } : {}),
+        ...(nodeRenames ? { nodeRenames } : {}),
+        ...(nodeNameTemplate ? { nodeNameTemplate } : {}),
+        createdAt: previous?.createdAt ?? now,
+        updatedAt: now,
+      });
+    }
+
+    await kv.put(KEY_SOURCES, JSON.stringify(stored));
+
+    // 删除已移除源的快照（尽力而为，失败不影响保存结果）
+    for (const item of existing) {
+      if (nextIds.has(item.id)) continue;
+      try {
+        await kv.delete(snapshotKey(item.id));
+      } catch {
+        // ignore
+      }
+    }
+
+    // 源集合或节点改名都会影响已生成的 YAML：清掉订阅缓存，下次访问重新生成。
+    // 顺带把「指向已删除源」的绑定剔掉：删掉一个源不需要逐条重存订阅，刷新后自然
+    // 只聚合仍然存在的源。剔空也保持 explicit——绝不退回「全部启用源」，否则用户没
+    // 勾选过的源会悄悄进订阅（详见 `SubscriptionSourceMode`）。
+    const subs = await listStoredSubscriptions();
+    let bindingsChanged = false;
+    const nextSubs = subs.map((sub) => {
+      if (resolveSourceMode(sub) !== "explicit") return sub;
+      const sourceIds = sub.sourceIds.filter((id) => nextIds.has(id));
+      if (sourceIds.length === sub.sourceIds.length) return sub;
+      bindingsChanged = true;
+      return { ...sub, sourceIds, sourceMode: "explicit" as SubscriptionSourceMode };
+    });
+    if (bindingsChanged) await writeSubscriptions(nextSubs);
+    for (const sub of nextSubs) {
+      try {
+        await kv.delete(cacheKey(sub.id));
+      } catch {
+        // ignore
+      }
+    }
+
+    return Promise.all(stored.map((item) => toSourceDto(item)));
+  }
+
+  /** 仅调整存储顺序，不改密文、更新时间、节点快照或订阅缓存。 */
+  async function reorderSources(ids: string[]): Promise<SourceDto[]> {
+    requireEncryptionKeys(env);
+    const stored = reorderByIds(await listStoredSources(), ids);
+    await kv.put(KEY_SOURCES, JSON.stringify(stored));
+    return Promise.all(stored.map(toSourceDto));
+  }
+
+  async function listStoredSubscriptions(): Promise<StoredSubscription[]> {
+    return readJsonArray<StoredSubscription>(kv, KEY_SUBS);
+  }
+
+  async function toSubscriptionDto(
+    stored: StoredSubscription,
+    origin: string
+  ): Promise<SubscriptionDto> {
+    const keys = requireEncryptionKeys(env);
+    let token: string;
+    try {
+      token = await decryptString(stored.tokenEnc, keys);
+    } catch {
+      throw new ApiError(
+        500,
+        "INTERNAL_ERROR",
+        "订阅数据解密失败，请重新创建订阅（ENCRYPTION_KEY 可能已更换）"
+      );
+    }
+    return {
+      id: stored.id,
+      name: stored.name,
+      sourceIds: stored.sourceIds,
+      sourceMode: resolveSourceMode(stored),
+      chainIds: stored.chainIds ?? [],
+      link: `${origin}/sub/${token}`,
+      // 创建订阅时 origin 为空，此时不产出半截短链
+      ...(stored.shortCode && origin ? { shortLink: `${origin}/s/${stored.shortCode}` } : {}),
+      createdAt: stored.createdAt,
+      updatedAt: stored.updatedAt,
+    };
+  }
+
+  async function listSubscriptions(origin: string): Promise<SubscriptionDto[]> {
+    requireEncryptionKeys(env);
+    const stored = await listStoredSubscriptions();
+    return Promise.all(stored.map((item) => toSubscriptionDto(item, origin)));
+  }
+
+  /** 仅调整订阅数组顺序，不改 token、更新时间与缓存。 */
+  async function reorderSubscriptions(ids: string[], origin: string): Promise<SubscriptionDto[]> {
+    requireEncryptionKeys(env);
+    const stored = reorderByIds(await listStoredSubscriptions(), ids);
+    await writeSubscriptions(stored);
+    return Promise.all(stored.map((item) => toSubscriptionDto(item, origin)));
+  }
+
+  async function writeSubscriptions(subs: StoredSubscription[]): Promise<void> {
+    await kv.put(KEY_SUBS, JSON.stringify(subs));
+  }
+
+  async function createSubscription(input: {
+    name: string;
+    sourceIds: string[];
+    sourceMode?: SubscriptionSourceMode;
+    chainIds?: string[];
+  }): Promise<{ dto: SubscriptionDto; token: string }> {
+    const keys = requireEncryptionKeys(env);
+    const subs = await listStoredSubscriptions();
+    const token = generateToken();
+    const tokenHash = await sha256Hex(token);
+    const now = new Date().toISOString();
+    const stored: StoredSubscription = {
+      id: randomId(),
+      name: input.name,
+      tokenHash,
+      tokenEnc: await encryptString(token, keys[0]),
+      sourceIds: resolveSourceMode(input) === "all" ? [] : input.sourceIds,
+      sourceMode: resolveSourceMode(input),
+      chainIds: input.chainIds ?? [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    subs.push(stored);
+    await writeSubscriptions(subs);
+    await kv.put(tokenIndexKey(tokenHash), stored.id);
+    return { dto: await toSubscriptionDto(stored, ""), token };
+  }
+
+  async function deleteSubscription(id: string): Promise<boolean> {
+    const subs = await listStoredSubscriptions();
+    const target = subs.find((item) => item.id === id);
+    if (!target) return false;
+    await writeSubscriptions(subs.filter((item) => item.id !== id));
+    await kv.delete(tokenIndexKey(target.tokenHash));
+    await kv.delete(cacheKey(id));
+    if (target.shortCode) await kv.delete(shortCodeKey(target.shortCode));
+    return true;
+  }
+
+  /**
+   * 轮换 token。短链同样是一条访问凭据，轮换时一并撤销，
+   * 否则「旧链接立即失效」对已经泄露的短链不成立。
+   */
+  async function rotateSubscriptionToken(
+    id: string,
+    origin: string
+  ): Promise<SubscriptionDto | null> {
+    const keys = requireEncryptionKeys(env);
+    const subs = await listStoredSubscriptions();
+    const index = subs.findIndex((item) => item.id === id);
+    if (index < 0) return null;
+
+    const previous = subs[index];
+    const { shortCode } = previous;
+    const token = generateToken();
+    const tokenHash = await sha256Hex(token);
+    const rotated: StoredSubscription = {
+      ...previous,
+      tokenHash,
+      tokenEnc: await encryptString(token, keys[0]),
+      updatedAt: new Date().toISOString(),
+    };
+    delete rotated.shortCode;
+    subs[index] = rotated;
+    await writeSubscriptions(subs);
+    await kv.delete(tokenIndexKey(previous.tokenHash));
+    await kv.put(tokenIndexKey(tokenHash), rotated.id);
+    if (shortCode) await kv.delete(shortCodeKey(shortCode));
+    return toSubscriptionDto(rotated, origin);
+  }
+
+  /**
+   * 更新订阅的名称、所含源与所含链。链接与 token 保持不变，
+   * 但源/链集合变化会改变生成的 YAML，因此必须清掉该订阅的缓存。
+   */
+  async function updateSubscription(
+    id: string,
+    patch: {
+      name?: string;
+      sourceIds?: string[];
+      sourceMode?: SubscriptionSourceMode;
+      chainIds?: string[];
+    },
+    origin: string
+  ): Promise<SubscriptionDto | null> {
+
+    const subs = await listStoredSubscriptions();
+    const index = subs.findIndex((item) => item.id === id);
+    if (index < 0) return null;
+
+    const previous = subs[index];
+    // 只传 sourceIds 的老客户端没有模式概念：沿用当前模式，别把 explicit 的空绑定
+    // 解释成「全部启用源」——那等于悄悄扩大订阅范围
+    const sourceMode = patch.sourceMode ?? resolveSourceMode(previous);
+    const updated: StoredSubscription = {
+      ...previous,
+      sourceMode,
+      sourceIds: sourceMode === "all" ? [] : patch.sourceIds ?? previous.sourceIds,
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.chainIds !== undefined ? { chainIds: patch.chainIds } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    subs[index] = updated;
+    await writeSubscriptions(subs);
+    await kv.delete(cacheKey(id));
+    return toSubscriptionDto(updated, origin);
+  }
+
+  async function findSubscriptionByToken(token: string): Promise<StoredSubscription | null> {
+    const tokenHash = await sha256Hex(token);
+    const id = await kv.get(tokenIndexKey(tokenHash), "text");
+    if (!id) return null;
+    const subs = await listStoredSubscriptions();
+    const target = subs.find((item) => item.id === id && item.tokenHash === tokenHash);
+    return target ?? null;
+  }
+
+  /**
+   * 为订阅生成短链。同一订阅最多保留一条，重复调用幂等返回现有短码。
+   * 短码是 16 字符 base64url（96 bit 熵），索引 `short:{code}` -> subscriptionId。
+   */
+  async function createShortLink(id: string, origin: string): Promise<SubscriptionDto | null> {
+    requireEncryptionKeys(env);
+    const subs = await listStoredSubscriptions();
+    const index = subs.findIndex((item) => item.id === id);
+    if (index < 0) return null;
+
+    const previous = subs[index];
+    if (previous.shortCode) return toSubscriptionDto(previous, origin);
+
+    let code = "";
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = generateShortCode();
+      if (await kv.get(shortCodeKey(candidate), "text")) continue;
+      code = candidate;
+      break;
+    }
+    if (!code) throw new ApiError(500, "INTERNAL_ERROR", "短链生成失败，请重试");
+
+    // 先占索引再写订阅记录：中途失败最多留下一条指向不存在订阅的索引，
+    // findSubscriptionByShortCode 的双条件校验会把它当成未命中。
+    await kv.put(shortCodeKey(code), previous.id);
+    const updated: StoredSubscription = {
+      ...previous,
+      shortCode: code,
+      updatedAt: new Date().toISOString(),
+    };
+    subs[index] = updated;
+    await writeSubscriptions(subs);
+    return toSubscriptionDto(updated, origin);
+  }
+
+  /** 撤销短链：清订阅记录里的短码并删索引。本来没有短链时幂等返回当前状态。 */
+  async function revokeShortLink(id: string, origin: string): Promise<SubscriptionDto | null> {
+    const subs = await listStoredSubscriptions();
+    const index = subs.findIndex((item) => item.id === id);
+    if (index < 0) return null;
+
+    const previous = subs[index];
+    if (!previous.shortCode) return toSubscriptionDto(previous, origin);
+
+    const { shortCode } = previous;
+    const updated: StoredSubscription = {
+      ...previous,
+      updatedAt: new Date().toISOString(),
+    };
+    delete updated.shortCode;
+    subs[index] = updated;
+    await writeSubscriptions(subs);
+    await kv.delete(shortCodeKey(shortCode));
+    return toSubscriptionDto(updated, origin);
+  }
+
+  /**
+   * 轮换短链：作废旧短码并签发新短码，token 链接保持不变。
+   *
+   * 与 createShortLink 的幂等语义不同，每次调用都换新码——短链外泄后只需要换分享入口，
+   * 已导入的客户端仍可继续用原 token 链接。
+   */
+  async function rotateShortLink(id: string, origin: string): Promise<SubscriptionDto | null> {
+    requireEncryptionKeys(env);
+    const subs = await listStoredSubscriptions();
+    const index = subs.findIndex((item) => item.id === id);
+    if (index < 0) return null;
+
+    const previous = subs[index];
+    const previousCode = previous.shortCode;
+
+    let code = "";
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = generateShortCode();
+      if (await kv.get(shortCodeKey(candidate), "text")) continue;
+      code = candidate;
+      break;
+    }
+    if (!code) throw new ApiError(500, "INTERNAL_ERROR", "短链生成失败，请重试");
+
+    // 先占新索引再写订阅记录：中途失败时记录里仍是旧短码，旧短链继续可用。
+    await kv.put(shortCodeKey(code), previous.id);
+    const updated: StoredSubscription = {
+      ...previous,
+      shortCode: code,
+      updatedAt: new Date().toISOString(),
+    };
+    subs[index] = updated;
+    await writeSubscriptions(subs);
+    if (previousCode && previousCode !== code) await kv.delete(shortCodeKey(previousCode));
+    return toSubscriptionDto(updated, origin);
+  }
+
+  /**
+   * 按短码解析订阅。索引命中后还要与订阅记录里的 shortCode 对齐，
+   * 这样残留索引（例如撤销时的写失败）不会把已经撤销的短链复活。
+   */
+  async function findSubscriptionByShortCode(code: string): Promise<StoredSubscription | null> {
+    if (!SHORT_CODE_PATTERN.test(code)) return null;
+    const id = await kv.get(shortCodeKey(code), "text");
+    if (!id) return null;
+    const subs = await listStoredSubscriptions();
+    return subs.find((item) => item.id === id && item.shortCode === code) ?? null;
+  }
+
+  async function getConfig(): Promise<{ config: Record<string, unknown>; isDefault: boolean }> {
+    const stored = await readJson<Record<string, unknown>>(kv, KEY_CONFIG);
+    if (!isPlainObject(stored)) {
+      return { config: buildDefaultUserConfig("standard") as unknown as Record<string, unknown>, isDefault: true };
+    }
+    return { config: stored, isDefault: false };
+  }
+
+  async function putConfig(config: Record<string, unknown>): Promise<void> {
+    await kv.put(KEY_CONFIG, JSON.stringify(config));
+  }
+
+  async function resetConfig(): Promise<void> {
+    await kv.delete(KEY_CONFIG);
+  }
+
+  /**
+   * 快照与缓存和源 payload 用同一套加密：KV 里不得留明文 server / port / 密码。
+   * 读不出来（升级前的明文记录、ENCRYPTION_KEY 变更）按未命中处理，由调用方重新抓取/生成。
+   */
+  async function getSnapshot(sourceId: string): Promise<SnapshotRecord | null> {
+    const keys = requireEncryptionKeys(env);
+    const raw = await kv.get(snapshotKey(sourceId), "text");
+    return decryptJson<SnapshotRecord>(snapshotKey(sourceId), raw, keys);
+  }
+
+  // Workers 批量读上限是 100 个 key，超过就分片并发读（每片仍只算 1 次操作）
+  const KV_BULK_READ_LIMIT = 100;
+
+  /**
+   * 批量读取多个源的快照，返回与 sourceIds 等长的数组（缺失为 null）。
+   * 走 KV 批量读：N 个源只消耗 ⌈N/100⌉ 次外部操作，而不是 N 次串行往返。
+   *
+   * 记录是密文，所以批量读取 `text`、解密在本地做（每片仍只算 1 次操作）。
+   * 不要为了「拿到对象」退回逐 key 的 `kv.get(key, "json")`——那会变成 N 次往返。
+   */
+  async function getSnapshots(sourceIds: string[]): Promise<Array<SnapshotRecord | null>> {
+    if (sourceIds.length === 0) return [];
+    const keys = requireEncryptionKeys(env);
+
+    const chunks: string[][] = [];
+    for (let index = 0; index < sourceIds.length; index += KV_BULK_READ_LIMIT) {
+      chunks.push(sourceIds.slice(index, index + KV_BULK_READ_LIMIT));
+    }
+
+    const maps = await Promise.all(
+      chunks.map((chunk) => kv.get(chunk.map((key) => snapshotKey(key)), "text"))
+    );
+
+    const values = new Map<string, string | null>();
+    for (const map of maps) {
+      for (const [key, value] of map) values.set(key, value);
+    }
+
+    return Promise.all(
+      sourceIds.map((id) => decryptJson<SnapshotRecord>(snapshotKey(id), values.get(snapshotKey(id)), keys))
+    );
+  }
+
+  async function putSnapshot(record: SnapshotRecord): Promise<void> {
+    const keys = requireEncryptionKeys(env);
+    await kv.put(snapshotKey(record.sourceId), await encryptJson(record, keys), {
+      expirationTtl: TTL_SNAPSHOT,
+    });
+  }
+
+  async function deleteSnapshot(sourceId: string): Promise<void> {
+    await kv.delete(snapshotKey(sourceId));
+  }
+
+  async function getCache(subId: string): Promise<CacheRecord | null> {
+    const keys = requireEncryptionKeys(env);
+    const raw = await kv.get(cacheKey(subId), "text");
+    return decryptJson<CacheRecord>(cacheKey(subId), raw, keys);
+  }
+
+  async function putCache(record: CacheRecord): Promise<void> {
+    const keys = requireEncryptionKeys(env);
+    await kv.put(cacheKey(record.subscriptionId), await encryptJson(record, keys), {
+      expirationTtl: TTL_CACHE,
+    });
+  }
+
+  async function deleteCache(subId: string): Promise<void> {
+    await kv.delete(cacheKey(subId));
+  }
+
+  async function getStatus(): Promise<StatusRecord | null> {
+    return readJson<StatusRecord>(kv, KEY_STATUS);
+  }
+
+  async function putStatus(status: StatusRecord): Promise<void> {
+    await kv.put(KEY_STATUS, JSON.stringify(status));
+  }
+
+  /**
+   * 新版本检测缓存（`meta:update-check`）。
+   * 只缓存版本号本身，TTL 6 小时；过期或缺失都按未命中处理，由调用方决定是否重新抓。
+   */
+  async function getUpdateCheck(): Promise<UpdateCheckRecord | null> {
+    return readJson<UpdateCheckRecord>(kv, KEY_UPDATE_CHECK);
+  }
+
+  async function putUpdateCheck(record: UpdateCheckRecord): Promise<void> {
+    await kv.put(KEY_UPDATE_CHECK, JSON.stringify(record), { expirationTtl: TTL_UPDATE_CHECK });
+  }
+
+  async function acquireLock(owner: string): Promise<boolean> {
+    const existing = await kv.get(KEY_LOCK, "text");
+    if (existing) return false;
+    await kv.put(KEY_LOCK, owner, { expirationTtl: TTL_LOCK });
+    return true;
+  }
+
+  async function releaseLock(owner: string): Promise<void> {
+    const existing = await kv.get(KEY_LOCK, "text");
+    if (existing === owner) await kv.delete(KEY_LOCK);
+  }
+
+  return {
+    listSources,
+    listSourceSummaries,
+    listStoredSources,
+    listStoredSubscriptions,
+    saveSources,
+    reorderSources,
+    listSubscriptions,
+    reorderSubscriptions,
+    createSubscription,
+    deleteSubscription,
+    updateSubscription,
+    rotateSubscriptionToken,
+    findSubscriptionByToken,
+    createShortLink,
+    revokeShortLink,
+    rotateShortLink,
+    findSubscriptionByShortCode,
+    getConfig,
+    putConfig,
+    resetConfig,
+    getSnapshot,
+    getSnapshots,
+    putSnapshot,
+    deleteSnapshot,
+    getCache,
+    putCache,
+    deleteCache,
+    getStatus,
+    putStatus,
+    acquireLock,
+    releaseLock,
+    getUpdateCheck,
+    putUpdateCheck,
+  };
+}
+
+export type Store = ReturnType<typeof createStore>;
+
+

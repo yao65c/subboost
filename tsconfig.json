@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@subboost/core": ["./packages/core/src/index.ts"],
+      "@subboost/core/*": ["./packages/core/src/*"],
+      "@subboost/server-core/*": ["./packages/server-core/src/*"],
+      "@subboost/ui/*": ["./packages/ui/src/*"]
+    }
+  },
+  "include": ["packages/**/*.ts", "packages/**/*.tsx"],
+  "exclude": ["node_modules", "dist"]
+}

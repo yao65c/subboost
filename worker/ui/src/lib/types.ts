@@ -1,0 +1,258 @@
+// 管理页与 Worker API 之间的 DTO 形状（对应 worker/src/types.ts 与 worker/src/dashboard.ts）
+/** 节点显示名覆盖表：key 是节点内容指纹，value 是用户设置的显示名 */
+export type NodeRenames = Record<string, string>;
+
+
+export type SourceKind = "remote" | "manual";
+
+export type SourceDto = {
+  id: string;
+  name: string;
+  kind: SourceKind;
+  url?: string;
+  manualText?: string;
+  enabled: boolean;
+  userAgent?: string;
+  nodeRenames?: NodeRenames;
+  /** 批量改名规则（源级）：生成时求值，优先级低于 nodeRenames */
+  nodeNameTemplate?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/**
+ * 订阅的源绑定方式。
+ *
+ * - `all`：聚合全部启用源；
+ * - `explicit`：只聚合勾选的源，勾选的源被删光时订阅只输出一个提示节点，
+ *   不会退回「全部启用源」。
+ */
+export type SubscriptionSourceMode = "all" | "explicit";
+
+export type SubscriptionDto = {
+  id: string;
+  name: string;
+  sourceIds: string[];
+  /** 源绑定方式：`all` = 全部启用源，`explicit` = 只聚合勾选的源 */
+  sourceMode: SubscriptionSourceMode;
+  /** 勾选的链：链在这条订阅里充当「一个源」 */
+  chainIds: string[];
+  link: string;
+  /** 已生成短链时才有值：`${origin}/s/${shortCode}`，与 link 输出同一份配置 */
+  shortLink?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/**
+ * 订阅里可勾选的「链」选项。
+ *
+ * 链建好后就是一个源：名称即源名，只有勾选它的订阅才会生成。
+ */
+export type ChainOption = {
+  id: string;
+  name: string;
+  enabled: boolean;
+};
+
+export type SourceRefreshStatus = {
+  sourceId: string;
+  ok: boolean;
+  nodeCount?: number;
+  error?: string;
+};
+
+export type SubscriptionRefreshStatus = {
+  subscriptionId: string;
+  ok: boolean;
+  nodeCount?: number;
+  error?: string;
+};
+
+export type StatusRecord = {
+  lastRunAt: string;
+  lastTrigger: "cron" | "manual";
+  durationMs: number;
+  /** 旧版本 Worker 不返回这三个字段：`ok` 缺省表示「未知」，不要当成失败 */
+  ok?: boolean;
+  lastSuccessAt?: string;
+  error?: string;
+  sources: SourceRefreshStatus[];
+  subscriptions: SubscriptionRefreshStatus[];
+};
+
+/** age 加密通道的实例能力（对应 worker/src/age.ts 的 AgeCapabilities） */
+export type AgeCapabilities = {
+  enabled: boolean;
+  only: boolean;
+  recipients: string[];
+  misconfigured: boolean;
+};
+
+export type AppCapabilities = {
+  age: AgeCapabilities;
+};
+
+export type AppState = {
+  app: { name: string; version: string };
+  sources: SourceDto[];
+  subscriptions: SubscriptionDto[];
+  config: Record<string, unknown>;
+  configIsDefault: boolean;
+  status: StatusRecord | null;
+  /** 「多久没成功刷新」判陈旧用的阈值；老版本 Worker 不返回 */
+  statusStaleAfterMs?: number;
+  /** 老版本 Worker 不返回这个字段，管理端按「未启用」处理 */
+  capabilities?: AppCapabilities;
+};
+
+export type SourceInput = {
+  id?: string;
+  name: string;
+  kind: SourceKind;
+  url?: string;
+  manualText?: string;
+  enabled?: boolean;
+  userAgent?: string;
+  nodeRenames?: NodeRenames;
+  nodeNameTemplate?: string;
+};
+
+/** 解析出的节点摘要（名称 + 协议 + 身份字段） */
+export type NodeSummary = {
+  key: string;
+  name: string;
+  originName: string;
+  type: string;
+  server?: string;
+  port?: number;
+  /** 内置 IP 库判定出的两位国家/地区码；域名与 IPv6 节点没有该字段 */
+  country?: string;
+  renamed: boolean;
+  /** 名字是谁改的：手动逐节点改名，还是命名模板 */
+  renameSource?: "manual" | "template";
+};
+
+export type ParseNodesResponse = {
+  nodes: NodeSummary[];
+  totalParsed: number;
+  totalFailed: number;
+  errors: string[];
+};
+
+export type SourceNodesResponse = {
+  source: {
+    id: string;
+    name: string;
+    kind: SourceKind;
+    enabled: boolean;
+    nodeRenames: NodeRenames;
+    nodeNameTemplate?: string;
+  };
+  fetchedAt: string | null;
+  nodeCount: number;
+  renamedCount: number;
+  nodes: NodeSummary[];
+  parseErrors: string[];
+};
+
+/**
+ * 「节点排序」画布上的一张卡片。
+ *
+ * `key` 是内容指纹（与改名表、链引用同一套），画布顺序就是按它落库的 `config.nodeOrder`。
+ */
+export type CanvasNodeSummary = NodeSummary & {
+  sourceId?: string;
+  sourceName?: string;
+  /** 机场信息节点：进 🚀 节点选择但不参与业务组 */
+  infoNode?: boolean;
+  /** 被链式代理当作落地节点（组里已被出口组顶替） */
+  chainLanding?: boolean;
+};
+
+/** `GET /api/subscriptions/:id/nodes` 的响应 */
+export type SubscriptionNodesResponse = {
+  subscription: { id: string; name: string };
+  nodeCount: number;
+  truncated: boolean;
+  sources: Array<{ id: string; name: string; nodeCount: number; missingSnapshot: boolean }>;
+  nodes: CanvasNodeSummary[];
+};
+
+export type ProtocolCount = { type: string; count: number };
+
+export type DashboardSourceStat = {
+  sourceId: string;
+  name: string;
+  kind: SourceKind;
+  enabled: boolean;
+  nodeCount: number;
+  renamedCount: number;
+  fetchedAt: string | null;
+  ok: boolean | null;
+  error?: string;
+  protocols: ProtocolCount[];
+};
+
+export type DashboardLastRun = {
+  at: string;
+  trigger: "cron" | "manual";
+  durationMs: number;
+  sourceOk: number;
+  sourceFailed: number;
+  subscriptionOk: number;
+  subscriptionFailed: number;
+};
+
+export type DashboardWarning = {
+  level: "warning" | "error";
+  message: string;
+};
+
+export type DashboardStats = {
+  generatedAt: string;
+  sources: { total: number; enabled: number; remote: number; manual: number };
+  subscriptions: { total: number; allSources: number; scoped: number };
+  nodes: { total: number; renamed: number; protocols: ProtocolCount[] };
+  sourceStats: DashboardSourceStat[];
+  lastRun: DashboardLastRun | null;
+  warnings: DashboardWarning[];
+};
+
+/** 链式代理逐条解析结果（对应 core 的 ProxyChainStatus） */
+export type ConfigPreviewChain = {
+  id: string;
+  name: string;
+  exitGroupName: string;
+  relayGroupName: string;
+  relayCount: number;
+  landingCount: number;
+  status:
+    | "ok"
+    | "empty-relay"
+    | "empty-landing"
+    | "missing-refs"
+    | "disabled"
+    | "name-conflict"
+    | "invalid";
+  /** 是否真的会写进配置 */
+  active: boolean;
+  /** 解析不到的节点引用数（源被删/停用或节点已不存在） */
+  missingRefs: number;
+  error?: string;
+};
+
+/** 用草稿配置试生成的结果（对应 worker/src/pipeline.ts 的 ConfigPreview） */
+export type ConfigPreview = {
+  sourceCount: number;
+  snapshotCount: number;
+  nodeCount: number;
+  proxyGroupCount: number;
+  ruleProviderCount: number;
+  /** 每条链的匹配数量与「为什么没生成」 */
+  chains: ConfigPreviewChain[];
+  rules: string[];
+};
+
+/** 管理页顶部导航的页面 id */
+export type PageId = "dashboard" | "sources" | "subscriptions" | "status" | "config";
